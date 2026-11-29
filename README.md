@@ -157,6 +157,12 @@ trained models are in its Zenodo archive (`gv-yolo12/weights.onnx`,
 your model and theirs side by side. The docstring at the top of `evaluate.py`
 explains why the same model scores so differently the two ways.
 
+Add `--match-rules` to see how much of the "error" is box size rather than missed
+pots: it rescores with looser rules (IoU 0.3, 0.1, any overlap, predicted centre
+inside the label). The label boxes in this dataset are drawn inconsistently, so a
+pot the model found can fail the 50% overlap rule and count as both a miss and a
+false alarm. If F1 jumps under the looser rules, that is what's happening.
+
 ## Known differences from the paper's exact setup
 
 - The paper trained YOLOv12 with Roboflow's own GitHub fork, not the

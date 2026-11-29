@@ -68,6 +68,34 @@ exactly (its recall here is a bit higher than the paper reports; the paper's
 YOLOv12 was trained on a different version of the Roboflow dataset than its
 YOLOv26, which may explain it).
 
+HOW MUCH DOES THE 50% OVERLAP RULE COST? (--match-rules)
+"@50" means a predicted box only counts if it overlaps the labelled box by at
+least half (IoU 0.5). Look at the example figures from visualize.py and you'll
+see pots the model clearly found, scored as BOTH a miss and a false alarm,
+because its box is smaller (or bigger) than the label drawn around the pot. In
+this dataset the label boxes are drawn inconsistently: some are snug around the
+bright return, some have a lot of seafloor padding, some include the shadow.
+For an object only 20-60 pixels across, a box that is a few pixels off fails
+the 50% rule.
+
+--match-rules prints Precision/Recall/F1 (at --pr-conf) under looser rules too:
+    IoU >= 0.5        the standard rule (should match the standard row above)
+    IoU >= 0.3, 0.1   partial overlap is enough
+    any overlap       the boxes touch at all
+    centre in label   the centre of the predicted box falls inside the label box
+                      (a good "did it find the pot?" rule that a huge sloppy
+                      box can't game as easily as "any overlap")
+    centre <= R px    with --center-radius R: predicted centre within R pixels of
+                      the label centre (the images have no fixed metres-per-pixel,
+                      so this is in pixels, not metres)
+Each pot can be claimed by one prediction only; the most confident prediction
+picks first. Unlike supervision's Precision (the standard and paper-style rows),
+this table counts boxes predicted on images with no labelled pots as false
+alarms, so its IoU >= 0.5 precision can be lower than the row above. It matches
+visualize.py. If F1 jumps between IoU 0.5 and the looser rules, most of your
+"errors" are box-size disagreements, not missed pots. That's a finding about
+the labels, not the model.
+
 USAGE
     python evaluate.py --weights runs/yolo12s/train/weights/best.pt \\
         --data <dataset>/data.yaml --split test
@@ -75,13 +103,61 @@ USAGE
     # add the paper-style row (one cutoff for everything; 0.25 unless --paper-conf)
     python evaluate.py --weights runs/yolo26s/train/weights/best.pt \\
         --data <dataset>/data.yaml --split test --paper-scoring
+
+    # how much of the "error" is box size? (add --center-radius 20 for a pixel-radius row)
+    python evaluate.py --weights runs/yolo26s/train/weights/best.pt \\
+        --data <dataset>/data.yaml --split test --match-rules
 '''
 
 import argparse
 import os
 
+import numpy as np
 import supervision as sv
 import yaml
+
+
+def match_score(predictions, targets, kind, value):
+    '''Precision, recall, F1 and hit count under one matching rule (see --match-rules).
+
+    kind 'iou': overlap >= value (value 0 means any overlap at all).
+    kind 'inside': predicted box centre inside the label box.
+    kind 'radius': predicted centre within `value` pixels of the label centre.
+    One-to-one: the most confident prediction claims first; among the labels it
+    could claim, it takes the one it overlaps most (or is closest to, for radius).
+    Prediction and label must have the same class.
+    '''
+    tp = n_pred = n_true = 0
+    for pred, true in zip(predictions, targets):
+        n_pred += len(pred)
+        n_true += len(true)
+        if len(pred) == 0 or len(true) == 0:
+            continue
+        overlap = sv.box_iou_batch(pred.xyxy, true.xyxy)
+        pc = (pred.xyxy[:, :2] + pred.xyxy[:, 2:]) / 2
+        tc = (true.xyxy[:, :2] + true.xyxy[:, 2:]) / 2
+        dist = np.linalg.norm(pc[:, None, :] - tc[None, :, :], axis=2)
+        if kind == 'iou':
+            ok = overlap > 0 if value == 0 else overlap >= value
+            pref = overlap
+        elif kind == 'inside':
+            ok = ((pc[:, None, 0] >= true.xyxy[None, :, 0]) & (pc[:, None, 0] <= true.xyxy[None, :, 2]) &
+                  (pc[:, None, 1] >= true.xyxy[None, :, 1]) & (pc[:, None, 1] <= true.xyxy[None, :, 3]))
+            pref = overlap
+        else:
+            ok = dist <= value
+            pref = -dist
+        ok &= pred.class_id[:, None] == true.class_id[None, :]
+        claimed = np.zeros(len(true), dtype=bool)
+        for j in np.argsort(-pred.confidence):
+            cand = np.where(ok[j] & ~claimed)[0]
+            if len(cand):
+                claimed[cand[np.argmax(pref[j, cand])]] = True
+                tp += 1
+    p = tp / n_pred if n_pred else 0.0
+    r = tp / n_true if n_true else 0.0
+    f1 = (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+    return p, r, f1, tp
 
 
 def main():
@@ -125,6 +201,13 @@ def main():
                           '(non-maximum suppression). Left unset, Ultralytics uses its own default for '
                           'the model, which is what training and every earlier result used. The paper '
                           'doesn\'t say what it used, so if you set this, report it.')
+    ap.add_argument('--match-rules', action='store_true',
+                     help='Also print Precision/Recall/F1 (at --pr-conf) under looser matching rules: '
+                          'IoU 0.5, 0.3, 0.1, any overlap, and predicted centre inside the label box. '
+                          'Shows how much of the "error" is box-size disagreement (see the top of this file).')
+    ap.add_argument('--center-radius', type=float, default=None,
+                     help='With --match-rules, add a row where a prediction counts if its centre is '
+                          'within this many PIXELS of the label centre.')
     args = ap.parse_args()
 
     with open(args.data) as f:
@@ -183,6 +266,28 @@ def main():
         'Scoring', 'Precision@50', 'Recall@50', 'F1@50', 'mAP@50', 'mAP@50-95'))
     for label, (p, r, f1, m50, m5095) in rows:
         print('{:<44} {:>12.3f} {:>10.3f} {:>8.3f} {:>8.3f} {:>10.3f}'.format(label, p, r, f1, m50, m5095))
+    # supervision's Precision quietly skips images that have no labelled pots, so any
+    # box the model draws on an empty image is never counted as a false alarm.
+    empty = [d for d, t in zip(above(args.pr_conf), targets) if len(t) == 0]
+    if empty:
+        print('Note: {} of {} images have no labelled pots. supervision\'s Precision ignores the {} boxes '
+              'predicted on them (conf>={:g}),\nso the Precision@50 above leaves those false alarms out. '
+              'The --match-rules table and visualize.py count them.'.format(
+                  len(empty), len(targets), sum(len(d) for d in empty), args.pr_conf))
+    if args.match_rules:
+        rules = [('IoU >= 0.5', 'iou', 0.5), ('IoU >= 0.3', 'iou', 0.3), ('IoU >= 0.1', 'iou', 0.1),
+                 ('any overlap', 'iou', 0.0), ('centre in label', 'inside', None)]
+        if args.center_radius is not None:
+            rules.append(('centre <= {:g} px from label centre'.format(args.center_radius),
+                          'radius', args.center_radius))
+        print()
+        print('Matching rules, Precision/Recall/F1 at conf>={:g}:'.format(args.pr_conf))
+        print('{:<44} {:>12} {:>10} {:>8} {:>8}'.format('Rule', 'Precision', 'Recall', 'F1', 'hits'))
+        kept = above(args.pr_conf)
+        for label, kind, value in rules:
+            p, r, f1, tp = match_score(kept, targets, kind, value)
+            print('{:<44} {:>12.3f} {:>10.3f} {:>8.3f} {:>8d}'.format(label, p, r, f1, tp))
+
     print()
     print('Paper Table 3, for reference (compare to the paper-style row):')
     print('YOLOv12  0.516  0.263  0.348  0.157  0.060')
