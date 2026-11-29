@@ -29,20 +29,46 @@ THE FIVE NUMBERS THIS PRINTS
 "@50" in each name refers to the overlap threshold (IoU, Intersection over
 Union) used to decide a predicted box "hit" the true one: at least 50% overlap.
 
-This computes all five the same way the paper's own Table 3 did (via the
-`supervision` library, IoU 0.5), so the printed numbers sit directly next to it:
+This computes all five with the same library the paper's own Table 3 used
+(`supervision`, pinned to the paper's v0.27.0 in environment.yml, IoU 0.5):
 
     Model    Precision@50  Recall@50  F1@50   mAP@50  mAP@50-95
     YOLOv12  0.516         0.263      0.348   0.157   0.060
     YOLOv26  0.667         0.085      0.150   0.074   0.030
     RF-DETR  0.006         0.979      0.011   0.379   0.148
 
-(The paper used `supervision` v0.27.0; whatever version is installed here may
-differ slightly.)
+TWO WAYS TO SCORE: "standard" AND "paper-style"
+By default this prints the standard way to score a detector: mAP from every
+prediction (confidence cutoff 0.001), and Precision/Recall/F1 at one sensible
+operating point (cutoff 0.25, Ultralytics' default).
+
+The paper doesn't say what confidence cutoff it used. Its numbers look like
+ONE cutoff of about 0.5 was applied before everything was scored, mAP included.
+Two clues: GhostVision (the paper's own app) defaults to a confidence of 0.5,
+and scoring a YOLOv26 model with a 0.45-0.5 cutoff on everything reproduces the
+paper's YOLOv26 row closely (low recall, high precision, mAP near 0.07). This is
+our best reconstruction, not something the paper states.
+
+Add --paper-scoring to print a second row scored that way, so you can compare
+your model to the paper like-for-like. Expect the paper-style mAP to be much
+lower than the standard one. That's the point to notice: cutting predictions
+at 0.5 before computing mAP throws away most of the sweep mAP is supposed to
+measure, and it punishes models that score their correct boxes cautiously
+(YOLOv26 does). Same model, very different numbers, purely from how it was
+scored.
+
+What --paper-scoring can NOT fix: the paper trained YOLOv12 with Roboflow's
+own tools, not the `ultralytics` package used here, so a YOLOv12 trained with
+this repo is a genuinely different model and won't line up with the paper's
+YOLOv12 row under any scoring.
 
 USAGE
-    python evaluate.py --weights runs/yolo12s/train/weights/best.pt \
+    python evaluate.py --weights runs/yolo12s/train/weights/best.pt \\
         --data <dataset>/data.yaml --split test
+
+    # add the paper-style row (one cutoff for everything; 0.5 unless --paper-conf)
+    python evaluate.py --weights runs/yolo26s/train/weights/best.pt \\
+        --data <dataset>/data.yaml --split test --paper-scoring
 '''
 
 import argparse
@@ -76,7 +102,23 @@ def main():
                           'that bad), before the two were split apart.')
     ap.add_argument('--iou', type=float, default=0.5,
                      help='How much a predicted box must overlap the true box to count as a correct '
-                          'detection (0-1). Paper: 0.5, i.e. at least half overlap.')
+                          'detection (0-1). Paper: 0.5, i.e. at least half overlap. Note: supervision\'s '
+                          'Precision/Recall always report the 0.5 value, so this is a reminder of what '
+                          '"@50" means rather than a knob.')
+    ap.add_argument('--paper-scoring', action='store_true',
+                     help='Also print a "paper-style" row: ONE confidence cutoff (--paper-conf) applied '
+                          'to every prediction before ALL five numbers are computed, mAP included. Our '
+                          'best reconstruction of how the paper scored its Table 3 (see the top of '
+                          'this file).')
+    ap.add_argument('--paper-conf', type=float, default=0.5,
+                     help='The single cutoff --paper-scoring uses. 0.5 = GhostVision\'s default '
+                          'confidence; the paper never states its value.')
+    ap.add_argument('--nms-iou', type=float, default=None,
+                     help='When the model draws several overlapping boxes on one object, it keeps the '
+                          'most confident and drops any other box overlapping it by more than this '
+                          '(non-maximum suppression). Left unset, Ultralytics uses its own default for '
+                          'the model, which is what training and every earlier result used. The paper '
+                          'doesn\'t say what it used, so if you set this, report it.')
     args = ap.parse_args()
 
     with open(args.data) as f:
@@ -91,45 +133,52 @@ def main():
         images_directory_path=images_dir,
         annotations_directory_path=labels_dir,
         data_yaml_path=args.data,
-        show_progress=True,
     )
     print('{} images, {} classes: {}'.format(len(dataset), len(dataset.classes), dataset.classes))
 
     from ultralytics import YOLO
     model = YOLO(args.weights)
 
-    map_metric = sv.metrics.MeanAveragePrecision()
-    precision_metric = sv.metrics.Precision()
-    recall_metric = sv.metrics.Recall()
-
-    # Two separate prediction passes at the two thresholds explained above.
-    predictions_list_map = []
-    predictions_list_pr = []
-    targets_list = []
+    # ONE prediction pass at the lowest cutoff anything below needs, then each
+    # scoring style keeps only the boxes at or above its own cutoff. This gives
+    # the same boxes as re-running the model at each cutoff (overlap removal
+    # never lets a less confident box knock out a more confident one), at a
+    # fraction of the run time.
+    cutoffs = [args.map_conf, args.pr_conf] + ([args.paper_conf] if args.paper_scoring else [])
+    nms = {} if args.nms_iou is None else {'iou': args.nms_iou}
+    predictions = []
+    targets = []
     for image_path, image, ground_truth in dataset:
-        result_map = model.predict(image, conf=args.map_conf, verbose=False)[0]
-        predictions_list_map.append(sv.Detections.from_ultralytics(result_map))
+        result = model.predict(image, conf=min(cutoffs), verbose=False, **nms)[0]
+        predictions.append(sv.Detections.from_ultralytics(result))
+        targets.append(ground_truth)
 
-        result_pr = model.predict(image, conf=args.pr_conf, verbose=False)[0]
-        predictions_list_pr.append(sv.Detections.from_ultralytics(result_pr))
+    def above(cutoff):
+        return [d[d.confidence >= cutoff] for d in predictions]
 
-        targets_list.append(ground_truth)
+    def score(map_conf, pr_conf):
+        '''All five numbers: mAP from boxes >= map_conf, P/R/F1 from boxes >= pr_conf.'''
+        m = sv.metrics.MeanAveragePrecision().update(above(map_conf), targets).compute()
+        p = float(sv.metrics.Precision().update(above(pr_conf), targets).compute().precision_at_50)
+        r = float(sv.metrics.Recall().update(above(pr_conf), targets).compute().recall_at_50)
+        f1 = (2 * p * r / (p + r)) if (p + r) > 0 else 0.0
+        return p, r, f1, float(m.map50), float(m.map50_95)
 
-    map_result = map_metric.update(predictions_list_map, targets_list).compute()
-    precision_result = precision_metric.update(predictions_list_pr, targets_list).compute()
-    recall_result = recall_metric.update(predictions_list_pr, targets_list).compute()
-
-    p50 = float(precision_result.precision_at_50)
-    r50 = float(recall_result.recall_at_50)
-    f1_50 = (2 * p50 * r50 / (p50 + r50)) if (p50 + r50) > 0 else 0.0
+    rows = [('standard (mAP conf>={:g}, P/R conf>={:g})'.format(args.map_conf, args.pr_conf),
+             score(args.map_conf, args.pr_conf))]
+    if args.paper_scoring:
+        rows.append(('paper-style (everything conf>={:g})'.format(args.paper_conf),
+                     score(args.paper_conf, args.paper_conf)))
 
     print()
-    print('{:<12} {:>12} {:>10} {:>8} {:>8} {:>10}'.format('Model', 'Precision@50', 'Recall@50', 'F1@50', 'mAP@50', 'mAP@50-95'))
-    print('{:<12} {:>12.3f} {:>10.3f} {:>8.3f} {:>8.3f} {:>10.3f}'.format(
-        os.path.basename(args.weights), p50, r50, f1_50, float(map_result.map50), float(map_result.map50_95)
-    ))
+    print('Model: {}   (NMS IoU: {})'.format(
+        args.weights, 'Ultralytics default' if args.nms_iou is None else '{:g}'.format(args.nms_iou)))
+    print('{:<44} {:>12} {:>10} {:>8} {:>8} {:>10}'.format(
+        'Scoring', 'Precision@50', 'Recall@50', 'F1@50', 'mAP@50', 'mAP@50-95'))
+    for label, (p, r, f1, m50, m5095) in rows:
+        print('{:<44} {:>12.3f} {:>10.3f} {:>8.3f} {:>8.3f} {:>10.3f}'.format(label, p, r, f1, m50, m5095))
     print()
-    print('Paper Table 3, for reference:')
+    print('Paper Table 3, for reference (compare to the paper-style row):')
     print('YOLOv12  0.516  0.263  0.348  0.157  0.060')
     print('YOLOv26  0.667  0.085  0.150  0.074  0.030')
     print('RF-DETR  0.006  0.979  0.011  0.379  0.148')

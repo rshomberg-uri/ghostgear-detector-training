@@ -14,4 +14,4 @@ dependencies:
       - pillow        # image loading, used by dataset_to_yolo.py
       - pyyaml        # reads/writes data.yaml
       - ultralytics   # YOLO training + inference (pulls in torch automatically)
-      - supervision   # the metrics library evaluate.py uses to score results
+      - supervision==0.27.0   # the metrics library evaluate.py uses; pinned to the paper's version
