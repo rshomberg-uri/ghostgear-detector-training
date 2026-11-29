@@ -42,31 +42,37 @@ By default this prints the standard way to score a detector: mAP from every
 prediction (confidence cutoff 0.001), and Precision/Recall/F1 at one sensible
 operating point (cutoff 0.25, Ultralytics' default).
 
-The paper doesn't say what confidence cutoff it used. Its numbers look like
-ONE cutoff of about 0.5 was applied before everything was scored, mAP included.
-Two clues: GhostVision (the paper's own app) defaults to a confidence of 0.5,
-and scoring a YOLOv26 model with a 0.45-0.5 cutoff on everything reproduces the
-paper's YOLOv26 row closely (low recall, high precision, mAP near 0.07). This is
-our best reconstruction, not something the paper states.
+The paper doesn't say what confidence cutoff it used. We worked it out by
+scoring the paper's own released YOLOv26 model (see "Scoring the paper's own
+models" below): it reproduces the paper's whole YOLOv26 row (0.667, 0.085,
+0.150, 0.074, 0.030) when ONE cutoff of 0.25 is applied before everything is
+scored, mAP included. In other words, the paper ran the model at Ultralytics'
+default confidence (0.25) and computed all five numbers from those boxes.
 
 Add --paper-scoring to print a second row scored that way, so you can compare
-your model to the paper like-for-like. Expect the paper-style mAP to be much
-lower than the standard one. That's the point to notice: cutting predictions
-at 0.5 before computing mAP throws away most of the sweep mAP is supposed to
-measure, and it punishes models that score their correct boxes cautiously
-(YOLOv26 does). Same model, very different numbers, purely from how it was
-scored.
+your model to the paper like-for-like. Precision/Recall/F1 come out the same as
+the standard row (both use 0.25); mAP comes out much lower. That's the point to
+notice: cutting predictions at 0.25 before computing mAP throws away most of the
+sweep mAP is supposed to measure, and it punishes models that score their
+correct boxes cautiously (YOLOv26 does). Same model, very different numbers,
+purely from how it was scored.
 
-What --paper-scoring can NOT fix: the paper trained YOLOv12 with Roboflow's
-own tools, not the `ultralytics` package used here, so a YOLOv12 trained with
-this repo is a genuinely different model and won't line up with the paper's
-YOLOv12 row under any scoring.
+SCORING THE PAPER'S OWN MODELS
+The paper's trained models are in its Zenodo archive (linked from the dataset
+page): gv-yolo12/weights.onnx and gv-yolo26/weights.onnx. They load directly:
+    python evaluate.py --weights <archive>/gv-yolo26/weights.onnx \\
+        --data <dataset>/data.yaml --split test --paper-scoring
+That puts your model and theirs side by side under identical scoring. Their
+YOLOv26 matches the paper's table exactly; their YOLOv12 comes close but not
+exactly (its recall here is a bit higher than the paper reports; the paper's
+YOLOv12 was trained on a different version of the Roboflow dataset than its
+YOLOv26, which may explain it).
 
 USAGE
     python evaluate.py --weights runs/yolo12s/train/weights/best.pt \\
         --data <dataset>/data.yaml --split test
 
-    # add the paper-style row (one cutoff for everything; 0.5 unless --paper-conf)
+    # add the paper-style row (one cutoff for everything; 0.25 unless --paper-conf)
     python evaluate.py --weights runs/yolo26s/train/weights/best.pt \\
         --data <dataset>/data.yaml --split test --paper-scoring
 '''
@@ -107,12 +113,12 @@ def main():
                           '"@50" means rather than a knob.')
     ap.add_argument('--paper-scoring', action='store_true',
                      help='Also print a "paper-style" row: ONE confidence cutoff (--paper-conf) applied '
-                          'to every prediction before ALL five numbers are computed, mAP included. Our '
-                          'best reconstruction of how the paper scored its Table 3 (see the top of '
-                          'this file).')
-    ap.add_argument('--paper-conf', type=float, default=0.5,
-                     help='The single cutoff --paper-scoring uses. 0.5 = GhostVision\'s default '
-                          'confidence; the paper never states its value.')
+                          'to every prediction before ALL five numbers are computed, mAP included. This '
+                          'is how the paper scored its Table 3: it reproduces the paper\'s YOLOv26 row '
+                          'exactly when run on the paper\'s own released model (see the top of this file).')
+    ap.add_argument('--paper-conf', type=float, default=0.25,
+                     help='The single cutoff --paper-scoring uses. 0.25 = Ultralytics\' default '
+                          'confidence, the value that reproduces the paper\'s table.')
     ap.add_argument('--nms-iou', type=float, default=None,
                      help='When the model draws several overlapping boxes on one object, it keeps the '
                           'most confident and drops any other box overlapping it by more than this '

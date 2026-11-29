@@ -148,15 +148,14 @@ so treat that specific comparison as informative, not confirmed identical
 methodology.
 
 To compare like-for-like with the paper, add `--paper-scoring` to `evaluate.py`.
-It prints a second row where one confidence cutoff (0.5 by default, set with
-`--paper-conf`) is applied before all five numbers are computed. That is our best
-reconstruction of how the paper scored its test set: GhostVision's own default
-confidence is 0.5, and scoring a YOLOv26 model this way lands close to the paper's
-YOLOv26 row. The paper never states its cutoff, so treat this as a reconstruction,
-not a confirmed match. It won't make a YOLOv12 trained here match the paper's
-YOLOv12, because the paper trained that one with Roboflow's tools instead of the
-`ultralytics` package. The docstring at the top of `evaluate.py` explains why the
-same model scores so differently the two ways.
+It prints a second row where one confidence cutoff (0.25 by default, set with
+`--paper-conf`) is applied before all five numbers are computed, mAP included.
+That is how the paper scored its test set: the paper's own released YOLOv26
+model, scored this way, reproduces the paper's YOLOv26 row exactly. The paper's
+trained models are in its Zenodo archive (`gv-yolo12/weights.onnx`,
+`gv-yolo26/weights.onnx`) and `evaluate.py` loads them directly, so you can score
+your model and theirs side by side. The docstring at the top of `evaluate.py`
+explains why the same model scores so differently the two ways.
 
 ## Known differences from the paper's exact setup
 
